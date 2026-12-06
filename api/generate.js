@@ -9,17 +9,23 @@ const PROMPTS = {
     "sections": [{ "title": "Topic title", "summary": "Concise 2-3 sentence summary" }],
     "topConcepts": ["Concept 1", "Concept 2", "Concept 3", "Concept 4", "Concept 5", "Concept 6", "Concept 7", "Concept 8"]
   }
-  Create 4-8 logical topic sections even if the PDF has no explicit headings.`,
+  Create 4-8 logical topic sections.`,
 
-  concepts: `Extract 12-16 key technical concepts from this document (ignore filler words like "which" or "thus"). Return JSON:
+  concepts: `Extract 12-16 key technical concepts from this document (no filler words). Return JSON:
   { "concepts": [{ "word": "Concept name", "category": "Topic area", "context": "1-2 sentence clear explanation" }] }`,
 
-  mindmap: `Create a structured topic map from this document. Return JSON:
-  { "branches": [{ "title": "Main topic", "children": ["Subtopic 1", "Subtopic 2", "Subtopic 3", "Subtopic 4"] }] }
-  Include 4-7 main topics.`,
+  mindmap: `Create an interactive topic map from this document. Return JSON:
+  {
+    "branches": [{
+      "title": "Main topic",
+      "summary": "1-2 sentence overview of this branch",
+      "children": [{ "name": "Subtopic", "detail": "2-3 sentence clear explanation from the PDF" }]
+    }]
+  }
+  Include 4-6 main topics with 3-4 subtopics each.`,
 
-  flashcards: `Create 12-15 active-recall study flashcards from this document. Return JSON:
-  { "cards": [{ "front": "Clear question or term", "back": "Concise, accurate answer" }] }`,
+  flashcards: `Create 12-15 crisp, exam-ready active-recall flashcards from this document. Keep fronts short (under 15 words) and backs clear and concise (1-2 sentences). Return JSON:
+  { "cards": [{ "topic": "Short topic tag", "front": "Clear question or term", "hint": "3-6 word memory cue", "back": "Concise, accurate answer" }] }`,
 
   quiz: `Create 8-10 multiple-choice questions from this document. Return JSON:
   {
@@ -42,14 +48,14 @@ export default async function handler(req, res) {
     const { tool, documentText, question } = req.body;
     if (!documentText) return res.status(400).json({ error: "Missing documentText" });
 
-    const clippedText = documentText.slice(0, 120000);
+    const clippedText = documentText.slice(0, 60000);
     const prompt =
       tool === "ask"
-        ? `Answer the user's question clearly using ONLY the document below.\n\nQuestion: ${question}\n\nDocument:\n${clippedText}`
+        ? `Answer the user's question clearly and concisely using ONLY the document below.\n\nQuestion: ${question}\n\nDocument:\n${clippedText}`
         : `${PROMPTS[tool]}\n\nDocument:\n${clippedText}`;
 
     const response = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
+      model: "gemini-3.5-flash-lite",
       contents: prompt,
       config: tool === "ask" ? undefined : { responseMimeType: "application/json" }
     });
