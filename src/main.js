@@ -14,12 +14,13 @@ const state = {
   quiz: [],
   flashcards: [],
   flashIndex: 0,
+  flashMastered: new Set(),
+  showHint: false,
   quizIndex: 0,
   quizScore: 0,
-  quizAnswers: [],
   selectedAnswer: null,
-  searchQuery: "",
-  mindMap: [],
+  mapOpen: {},
+  mapSelected: null,
   aiCache: {},
   loading: {},
   aiError: {}
@@ -102,20 +103,17 @@ function summarizeText(text, maxSentences = 7) {
   const scored = all.map((s, i) => {
     const words = s.toLowerCase().match(/[a-z][a-z0-9-]{2,}/g) || [];
     const score = words.reduce((sum, w) => sum + (freq[w] || 0), 0) / Math.max(words.length, 1);
-    const positionBonus = i < 3 ? 0.22 : 0;
-    const definitionBonus = /\b(is|are|refers to|defined as|consists of|means)\b/i.test(s) ? 0.18 : 0;
-    return { s, i, score: score + positionBonus + definitionBonus };
+    return { s, i, score: score + (i < 3 ? 0.22 : 0) };
   });
-  const chosen = scored.sort((a, b) => b.score - a.score).slice(0, maxSentences).sort((a, b) => a.i - b.i);
-  return chosen.map(x => x.s).join(" ");
+  return scored.sort((a,b) => b.score - a.score).slice(0, maxSentences).sort((a,b) => a.i - b.i).map(x => x.s).join(" ");
 }
 
 function extractConcepts(text, limit = 14) {
-  const stop = new Set(("the and for are but not you all any can had her was one our out day get has him his how its may new now old see two way who boy did its let put say she too use from with this that into have been were they them then than such also which that").split(" "));
+  const stop = new Set(("the and for are but not you all any can had her was one our out day get has him his how its may new now old see two way who boy did its let put say she too use from with this that into have been were they them then than such also which").split(" "));
   const words = text.toLowerCase().match(/[a-z][a-z0-9-]{3,}/g) || [];
   const counts = new Map();
   words.forEach(w => { if (!stop.has(w)) counts.set(w, (counts.get(w) || 0) + 1); });
-  return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit)
+  return [...counts.entries()].sort((a,b) => b[1] - a[1]).slice(0, limit)
     .map(([word, count]) => ({ word: word[0].toUpperCase() + word.slice(1), count }));
 }
 
@@ -123,7 +121,7 @@ function makeFlashcards(text) {
   const list = sentences(text).filter(s => /\b(is|are|means|defined as|refers to|consists of|known as)\b/i.test(s));
   return list.slice(0, 20).map(s => {
     const parts = s.split(/\s+(?:is|are|means|refers to|is defined as)\s+/i);
-    return { front: parts.length > 1 ? `Define: ${parts[0].replace(/[.?!]$/, "")}` : "What is the key idea?", back: s };
+    return { topic: "Key idea", front: parts.length > 1 ? `Define: ${parts[0].replace(/[.?!]$/, "")}` : "What is the key idea?", back: s };
   });
 }
 
@@ -134,16 +132,16 @@ function makeQuiz(text) {
     const answer = card.back;
     const wrong = concepts.filter(c => !answer.toLowerCase().includes(c.word.toLowerCase())).slice(i, i + 3).map(c => c.word);
     const options = [answer, ...wrong].slice(0, 4);
-    while (options.length < 4) options.push(`A related concept from the document (${options.length})`);
+    while (options.length < 4) options.push(`A related concept (${options.length})`);
     return { question: card.front, answer, options: options.sort(() => Math.random() - 0.5) };
   });
 }
 
 function makeMindMap(text) {
-  const sections = splitSections(text);
-  return sections.slice(0, 8).map(section => ({
+  return splitSections(text).slice(0, 6).map(section => ({
     title: section.title,
-    children: extractConcepts(section.text, 4).map(c => c.word)
+    summary: summarizeText(section.text, 2),
+    children: extractConcepts(section.text, 4).map(c => ({ name: c.word, detail: findContext(c.word, section.text) }))
   }));
 }
 
@@ -167,9 +165,15 @@ async function loadTool(tool) {
   try {
     const data = await fetchAI(tool);
     state.aiCache[tool] = data;
+    if (tool === "mindmap" && Array.isArray(data.branches)) {
+      state.mapOpen = Object.fromEntries(data.branches.map((_, i) => [i, true]));
+      state.mapSelected = data.branches[0] ? { title: data.branches[0].title, detail: data.branches[0].summary, type: "MAIN TOPIC" } : null;
+    }
     if (tool === "flashcards" && Array.isArray(data.cards)) {
       state.flashcards = data.cards;
       state.flashIndex = 0;
+      state.flashMastered = new Set();
+      state.showHint = false;
     }
     if (tool === "quiz" && Array.isArray(data.questions)) {
       state.quiz = data.questions;
@@ -187,7 +191,7 @@ async function loadTool(tool) {
 }
 
 function loadingBanner(label) {
-  return `<div class="overview-card"><div class="overview-icon">✦</div><p>Generating ${label} with Gemini AI… this usually takes 2–5 seconds.</p></div>`;
+  return `<div class="overview-card"><div class="overview-icon">✦</div><p>Generating ${label} with Gemini AI…</p></div>`;
 }
 
 function showToast(message) {
@@ -273,10 +277,10 @@ function summaryView() {
         <div class="section-heading"><div><h3>Executive overview</h3><p>The big picture, at a glance.</p></div><span class="mini-tag"><span>✦</span> ${badge}</span></div>
         <div class="overview-card"><div class="overview-icon">✦</div><p>${escapeHtml(executive)}</p><div class="overview-foot"><span>Generated from ${state.pages.length} pages</span><span>${ai ? "Powered by Gemini" : "Local fallback"}</span></div></div>
         <div class="section-heading section-heading-spaced"><div><h3>Section breakdown</h3><p>Explore the document, one topic at a time.</p></div><span class="count-tag">${sections.length} sections</span></div>
-        <div class="section-list">${sections.map((s, i) => `<details class="section-card" ${i === 0 ? "open" : ""}><summary><span class="section-number">${String(i + 1).padStart(2, "0")}</span><span class="section-title">${escapeHtml(s.title)}</span><span class="detail-chevron">⌄</span></summary><div class="section-content"><p>${escapeHtml(s.summary || "Not enough text was found in this section.")}</p></div></details>`).join("")}</div>
+        <div class="section-list">${sections.map((s, i) => `<details class="section-card" ${i === 0 ? "open" : ""}><summary><span class="section-number">${String(i+1).padStart(2,"0")}</span><span class="section-title">${escapeHtml(s.title)}</span><span class="detail-chevron">⌄</span></summary><div class="section-content"><p>${escapeHtml(s.summary || "Not enough text was found in this section.")}</p></div></details>`).join("")}</div>
       </section>
       <aside class="right-column">
-        <div class="side-card"><div class="side-card-title"><span class="side-card-icon violet">◈</span><b>Document insights</b></div><div class="stat-row"><span>Pages</span><b>${state.pages.length}</b></div><div class="stat-row"><span>Words extracted</span><b>${wordCount(state.fullText).toLocaleString()}</b></div><div class="stat-row"><span>Sections found</span><b>${sections.length}</b></div><div class="stat-row"><span>Reading time</span><b>${Math.max(1, Math.ceil(wordCount(state.fullText) / 220))} min</b></div></div>
+        <div class="side-card"><div class="side-card-title"><span class="side-card-icon violet">◈</span><b>Document insights</b></div><div class="stat-row"><span>Pages</span><b>${state.pages.length}</b></div><div class="stat-row"><span>Words extracted</span><b>${wordCount(state.fullText).toLocaleString()}</b></div><div class="stat-row"><span>Sections found</span><b>${sections.length}</b></div><div class="stat-row"><span>Reading time</span><b>${Math.max(1, Math.ceil(wordCount(state.fullText)/220))} min</b></div></div>
         <div class="side-card key-card"><div class="side-card-title"><span class="side-card-icon amber">✧</span><b>Top concepts</b></div><div class="concept-chips">${topConcepts.map(w => `<span>${escapeHtml(w)}</span>`).join("")}</div><button class="side-link" data-tool="concepts">Explore all concepts <span>→</span></button></div>
         <div class="tip-card"><div class="tip-spark">✦</div><b>Make it stick.</b><p>Turn this document into flashcards and test your understanding with a quick practice quiz.</p><button data-tool="flashcards">Start revising <span>→</span></button></div>
       </aside>
@@ -286,7 +290,7 @@ function summaryView() {
 function readerView() {
   return `${pageIntro("READ & UNDERSTAND", "PDF reader", "Your document, cleanly extracted and ready to explore.", `<button class="secondary-btn" data-action="download-text">↓ Download text</button>`)}
     ${docBanner()}
-    <div class="reader-paper"><div class="reader-paper-head"><span>${escapeHtml(state.fileName)}</span><span>${state.pages.length} pages</span></div>${state.pages.map((p, i) => `<section class="reader-page"><div class="page-number">PAGE ${i + 1}</div><p>${escapeHtml(p).replace(/\n/g, "<br>")}</p></section>`).join("")}</div>`;
+    <div class="reader-paper"><div class="reader-paper-head"><span>${escapeHtml(state.fileName)}</span><span>${state.pages.length} pages</span></div>${state.pages.map((p,i) => `<section class="reader-page"><div class="page-number">PAGE ${i+1}</div><p>${escapeHtml(p).replace(/\n/g,"<br>")}</p></section>`).join("")}</div>`;
 }
 
 function conceptsView() {
@@ -295,12 +299,10 @@ function conceptsView() {
 
   const aiConcepts = state.aiCache.concepts?.concepts;
   const concepts = aiConcepts || extractConcepts(state.fullText, 24).map(c => ({
-    word: c.word,
-    category: `${c.count} mentions`,
-    context: findContext(c.word, state.fullText)
+    word: c.word, category: `${c.count} mentions`, context: findContext(c.word, state.fullText)
   }));
 
-  return `${intro}${docBanner()}<div class="concept-grid">${concepts.map((c, i) => `<article class="concept-card"><div class="concept-card-top"><span class="concept-index">${String(i + 1).padStart(2, "0")}</span><span class="concept-frequency">${escapeHtml(c.category || "Key concept")}</span></div><h3>${escapeHtml(c.word)}</h3><p>${escapeHtml(c.context)}</p></article>`).join("")}</div>`;
+  return `${intro}${docBanner()}<div class="concept-grid">${concepts.map((c,i) => `<article class="concept-card"><div class="concept-card-top"><span class="concept-index">${String(i+1).padStart(2,"0")}</span><span class="concept-frequency">${escapeHtml(c.category || "Key concept")}</span></div><h3>${escapeHtml(c.word)}</h3><p>${escapeHtml(c.context)}</p></article>`).join("")}</div>`;
 }
 
 function findContext(word, text) {
@@ -309,11 +311,44 @@ function findContext(word, text) {
 }
 
 function mindmapView() {
-  const intro = pageIntro("SEE THE BIG PICTURE", "Topic map", "A visual outline of the main topics and subtopics.", `<button class="secondary-btn" data-action="download-map">↓ Export outline</button>`);
-  if (state.loading.mindmap) return `${intro}${docBanner()}${loadingBanner("mind map")}`;
+  const intro = pageIntro("SEE THE BIG PICTURE", "Interactive topic map", "Click any branch to expand or collapse, and click any subtopic to inspect its explanation.", `<button class="secondary-btn" data-action="download-map">↓ Export outline</button>`);
+  if (state.loading.mindmap) return `${intro}${docBanner()}${loadingBanner("interactive mind map")}`;
 
   const map = state.aiCache.mindmap?.branches || makeMindMap(state.fullText);
-  return `${intro}${docBanner()}<div class="mindmap-wrap"><div class="map-root"><span>✦</span><b>${escapeHtml(state.fileName.replace(/\.pdf$/i, ""))}</b><small>DOCUMENT</small></div><div class="map-branches">${map.map((m, i) => `<div class="map-branch"><div class="map-node"><span>${String(i + 1).padStart(2, "0")}</span><b>${escapeHtml(m.title)}</b></div><div class="map-children">${(m.children || []).map(c => `<span>${escapeHtml(c)}</span>`).join("") || "<span>Content overview</span>"}</div></div>`).join("")}</div></div>`;
+  const selected = state.mapSelected || (map[0] ? { title: map[0].title, detail: map[0].summary || "", type: "MAIN TOPIC" } : null);
+
+  return `${intro}${docBanner()}
+    <div class="mindmap-wrap">
+      <div class="map-toolbar">
+        <span class="mini-tag"><span>✦</span> CLICK ANY NODE TO EXPLORE</span>
+        <div class="intro-actions">
+          <button class="secondary-btn" data-action="map-expand-all">Expand all</button>
+          <button class="secondary-btn" data-action="map-collapse-all">Collapse all</button>
+        </div>
+      </div>
+      <div class="map-root"><span>✦</span><b>${escapeHtml(state.fileName.replace(/\.pdf$/i,""))}</b><small>DOCUMENT</small></div>
+      <div class="map-branches">${map.map((m, i) => {
+        const isOpen = state.mapOpen[i] !== false;
+        const isSel = selected?.title === m.title;
+        return `<div class="map-branch ${isSel ? "selected" : ""}" data-branch="${i}">
+          <div class="map-branch-head">
+            <div class="map-node"><span>${String(i+1).padStart(2,"0")}</span><b>${escapeHtml(m.title)}</b></div>
+            <button class="map-toggle" data-toggle-branch="${i}">${isOpen ? "−" : "+"}</button>
+          </div>
+          ${isOpen ? `<div class="map-children">${(m.children || []).map((c, j) => {
+            const name = typeof c === "string" ? c : c.name;
+            const active = selected?.title === name ? "active" : "";
+            return `<button class="map-child-btn ${active}" data-branch-idx="${i}" data-child-idx="${j}">${escapeHtml(name)}</button>`;
+          }).join("")}</div>` : ""}
+        </div>`;
+      }).join("")}</div>
+      ${selected ? `<div class="map-detail">
+        <div class="map-detail-kicker">${escapeHtml(selected.type || "TOPIC DETAIL")}</div>
+        <h4>${escapeHtml(selected.title)}</h4>
+        <p>${escapeHtml(selected.detail || "Click a subtopic to view its explanation.")}</p>
+        <button class="primary-btn small" data-ask-topic="${escapeHtml(selected.title)}">Ask AI more about "${escapeHtml(selected.title)}" →</button>
+      </div>` : ""}
+    </div>`;
 }
 
 function askView() {
@@ -322,13 +357,37 @@ function askView() {
 }
 
 function flashcardsView() {
-  const intro = pageIntro("ACTIVE RECALL", "Flashcards", "Practice important definitions and ideas from your document.", state.flashcards.length ? `<span class="count-tag">${state.flashIndex + 1} / ${state.flashcards.length}</span>` : "");
+  const intro = pageIntro("ACTIVE RECALL", "Flashcards", "Click the card to flip, reveal hints, or shuffle the deck.", state.flashcards.length ? `<span class="count-tag">${state.flashMastered.size} / ${state.flashcards.length} MASTERED</span>` : "");
   if (state.loading.flashcards) return `${intro}${docBanner()}${loadingBanner("flashcards")}`;
 
   const cards = state.flashcards;
   if (!cards.length) return `<div>${intro}${docBanner()}<div class="empty-tool"><div>▧</div><h3>No flashcards found yet</h3><p>Try a PDF with definitions or explanatory content.</p></div></div>`;
-  const card = cards[state.flashIndex % cards.length];
-  return `${intro}${docBanner()}<div class="flash-wrap"><div class="flash-progress"><span style="width:${((state.flashIndex + 1) / cards.length) * 100}%"></span></div><button class="flash-card" id="flash-card"><span class="flash-label" id="flash-label">QUESTION</span><h2 id="flash-text">${escapeHtml(card.front)}</h2><span class="flip-hint">Click card to reveal answer ↻</span></button><div class="flash-controls"><button class="secondary-btn" data-action="flash-prev">← Previous</button><button class="primary-btn" data-action="flash-next">Next card →</button></div></div>`;
+  const idx = state.flashIndex % cards.length;
+  const card = cards[idx];
+  const isMastered = state.flashMastered.has(idx);
+
+  return `${intro}${docBanner()}
+    <div class="flash-wrap">
+      <div class="flash-meta">
+        <span class="flash-topic">${escapeHtml(card.topic || "Study Card")} · ${idx + 1} of ${cards.length}</span>
+        <div class="intro-actions">
+          ${card.hint ? `<button class="secondary-btn" data-action="toggle-hint">${state.showHint ? "Hide hint" : "Show hint"}</button>` : ""}
+          <button class="secondary-btn" data-action="shuffle-cards">Shuffle</button>
+        </div>
+      </div>
+      <div class="flash-progress"><span style="width:${((idx+1)/cards.length)*100}%"></span></div>
+      <button class="flash-card" id="flash-card">
+        <span class="flash-label" id="flash-label">QUESTION</span>
+        <h2 id="flash-text">${escapeHtml(card.front)}</h2>
+        ${state.showHint && card.hint ? `<div class="flash-hint-box">Hint: ${escapeHtml(card.hint)}</div>` : ""}
+        <span class="flip-hint">Click card to reveal answer ↻</span>
+      </button>
+      <div class="flash-controls">
+        <button class="secondary-btn" data-action="flash-prev">← Previous</button>
+        <button class="secondary-btn" data-action="toggle-mastered">${isMastered ? "✓ Mastered" : "Mark as mastered"}</button>
+        <button class="primary-btn" data-action="flash-next">Next card →</button>
+      </div>
+    </div>`;
 }
 
 function quizView() {
@@ -336,10 +395,10 @@ function quizView() {
 
   const quiz = state.quiz;
   if (!quiz.length) return `${pageIntro("CHECK YOUR UNDERSTANDING", "Practice test", "A quick knowledge check based on your uploaded document.")}${docBanner()}<div class="empty-tool"><div>☷</div><h3>Not enough content for a quiz</h3><p>Upload a document with clear explanatory content to generate a practice quiz.</p></div>`;
-  if (state.quizIndex >= quiz.length) return `${pageIntro("YOUR RESULTS", "Practice complete", "Nice work — here's how you did.")}${docBanner()}<div class="result-card"><div class="result-ring">${Math.round(state.quizScore / quiz.length * 100)}<small>%</small></div><h2>${state.quizScore} out of ${quiz.length} correct</h2><p>Keep practicing to strengthen your understanding.</p><button class="primary-btn" data-action="restart-quiz">Try again</button></div>`;
+  if (state.quizIndex >= quiz.length) return `${pageIntro("YOUR RESULTS", "Practice complete", "Nice work — here's how you did.")}${docBanner()}<div class="result-card"><div class="result-ring">${Math.round(state.quizScore/quiz.length*100)}<small>%</small></div><h2>${state.quizScore} out of ${quiz.length} correct</h2><p>Keep practicing to strengthen your understanding.</p><button class="primary-btn" data-action="restart-quiz">Try again</button></div>`;
   const q = quiz[state.quizIndex];
-  return `${pageIntro("CHECK YOUR UNDERSTANDING", "Practice test", "Choose the best answer for each question.", `<span class="count-tag">QUESTION ${state.quizIndex + 1} OF ${quiz.length}</span>`)}
-    ${docBanner()}<div class="quiz-wrap"><div class="quiz-progress"><span style="width:${(state.quizIndex / quiz.length) * 100}%"></span></div><div class="quiz-card"><div class="quiz-kicker">QUESTION ${String(state.quizIndex + 1).padStart(2, "0")}</div><h2>${escapeHtml(q.question)}</h2><div class="quiz-options">${q.options.map((o, i) => `<button class="quiz-option ${state.selectedAnswer === i ? "selected" : ""}" data-answer="${i}"><span>${String.fromCharCode(65 + i)}</span>${escapeHtml(o)}</button>`).join("")}</div><button class="primary-btn quiz-submit" data-action="submit-answer" ${state.selectedAnswer === null ? "disabled" : ""}>${state.quizIndex === quiz.length - 1 ? "Finish test" : "Next question"} →</button></div></div>`;
+  return `${pageIntro("CHECK YOUR UNDERSTANDING", "Practice test", "Choose the best answer for each question.", `<span class="count-tag">QUESTION ${state.quizIndex+1} OF ${quiz.length}</span>`)}
+    ${docBanner()}<div class="quiz-wrap"><div class="quiz-progress"><span style="width:${(state.quizIndex/quiz.length)*100}%"></span></div><div class="quiz-card"><div class="quiz-kicker">QUESTION ${String(state.quizIndex+1).padStart(2,"0")}</div><h2>${escapeHtml(q.question)}</h2><div class="quiz-options">${q.options.map((o,i) => `<button class="quiz-option ${state.selectedAnswer === i ? "selected" : ""}" data-answer="${i}"><span>${String.fromCharCode(65+i)}</span>${escapeHtml(o)}</button>`).join("")}</div><button class="primary-btn quiz-submit" data-action="submit-answer" ${state.selectedAnswer === null ? "disabled" : ""}>${state.quizIndex === quiz.length-1 ? "Finish test" : "Next question"} →</button></div></div>`;
 }
 
 function notesView() {
@@ -349,7 +408,7 @@ function notesView() {
 
   const aiSections = state.aiCache.notes?.sections;
   const sections = aiSections || splitSections(state.fullText).map(s => ({ title: s.title, bullets: sentences(s.text).slice(0, 5) }));
-  return `${intro}${docBanner()}<div class="notes-paper"><div class="notes-title"><span>STUDY NOTES</span><h2>${escapeHtml(state.fileName.replace(/\.pdf$/i, ""))}</h2></div>${sections.map((s, i) => `<section><h3><span>${i + 1}.</span> ${escapeHtml(s.title)}</h3><ul>${(s.bullets || []).map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul></section>`).join("")}</div>`;
+  return `${intro}${docBanner()}<div class="notes-paper"><div class="notes-title"><span>STUDY NOTES</span><h2>${escapeHtml(state.fileName.replace(/\.pdf$/i,""))}</h2></div>${sections.map((s,i) => `<section><h3><span>${i+1}.</span> ${escapeHtml(s.title)}</h3><ul>${(s.bullets || []).map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul></section>`).join("")}</div>`;
 }
 
 function content() {
@@ -392,18 +451,70 @@ function bindEvents() {
   }));
   document.querySelectorAll('[data-action="download-map"]').forEach(b => b.addEventListener("click", () => {
     const map = state.aiCache.mindmap?.branches || makeMindMap(state.fullText);
-    downloadText("topic-outline.txt", map.map(m => `${m.title}\n${(m.children || []).map(x => "  • " + x).join("\n")}`).join("\n\n"));
+    downloadText("topic-outline.txt", map.map(m => `${m.title}\n${(m.children || []).map(x => "  • " + (typeof x === "string" ? x : x.name)).join("\n")}`).join("\n\n"));
   }));
-  document.querySelectorAll('[data-action="flash-prev"]').forEach(b => b.addEventListener("click", () => { state.flashIndex = (state.flashIndex - 1 + state.flashcards.length) % state.flashcards.length; render(); }));
-  document.querySelectorAll('[data-action="flash-next"]').forEach(b => b.addEventListener("click", () => { state.flashIndex = (state.flashIndex + 1) % state.flashcards.length; render(); }));
+
+  // Interactive Mind Map events
+  document.querySelectorAll("[data-toggle-branch]").forEach(b => b.addEventListener("click", e => {
+    e.stopPropagation();
+    const i = Number(b.dataset.toggleBranch);
+    state.mapOpen[i] = state.mapOpen[i] === false;
+    render();
+  }));
+  document.querySelectorAll("[data-branch]").forEach(b => b.addEventListener("click", () => {
+    const map = state.aiCache.mindmap?.branches || makeMindMap(state.fullText);
+    const branch = map[Number(b.dataset.branch)];
+    if (branch) { state.mapSelected = { title: branch.title, detail: branch.summary || "", type: "MAIN TOPIC" }; render(); }
+  }));
+  document.querySelectorAll("[data-child-idx]").forEach(b => b.addEventListener("click", e => {
+    e.stopPropagation();
+    const map = state.aiCache.mindmap?.branches || makeMindMap(state.fullText);
+    const branch = map[Number(b.dataset.branchIdx)];
+    const child = branch?.children?.[Number(b.dataset.childIdx)];
+    if (child) {
+      state.mapSelected = typeof child === "string"
+        ? { title: child, detail: findContext(child, state.fullText), type: branch.title }
+        : { title: child.name, detail: child.detail, type: branch.title };
+      render();
+    }
+  }));
+  document.querySelector('[data-action="map-expand-all"]')?.addEventListener("click", () => {
+    const map = state.aiCache.mindmap?.branches || makeMindMap(state.fullText);
+    state.mapOpen = Object.fromEntries(map.map((_, i) => [i, true]));
+    render();
+  });
+  document.querySelector('[data-action="map-collapse-all"]')?.addEventListener("click", () => {
+    const map = state.aiCache.mindmap?.branches || makeMindMap(state.fullText);
+    state.mapOpen = Object.fromEntries(map.map((_, i) => [i, false]));
+    render();
+  });
+  document.querySelector("[data-ask-topic]")?.addEventListener("click", e => {
+    const topic = e.currentTarget.dataset.askTopic;
+    state.activeTool = "ask";
+    render();
+    const input = document.querySelector("#ask-input");
+    if (input) { input.value = `Explain ${topic} in detail from this PDF.`; input.focus(); }
+  });
+
+  // Flashcard events
+  document.querySelectorAll('[data-action="flash-prev"]').forEach(b => b.addEventListener("click", () => { state.flashIndex = (state.flashIndex - 1 + state.flashcards.length) % state.flashcards.length; state.showHint = false; render(); }));
+  document.querySelectorAll('[data-action="flash-next"]').forEach(b => b.addEventListener("click", () => { state.flashIndex = (state.flashIndex + 1) % state.flashcards.length; state.showHint = false; render(); }));
+  document.querySelector('[data-action="toggle-hint"]')?.addEventListener("click", () => { state.showHint = !state.showHint; render(); });
+  document.querySelector('[data-action="shuffle-cards"]')?.addEventListener("click", () => { state.flashcards = [...state.flashcards].sort(() => Math.random() - 0.5); state.flashIndex = 0; state.flashMastered = new Set(); state.showHint = false; render(); showToast("Deck shuffled."); });
+  document.querySelector('[data-action="toggle-mastered"]')?.addEventListener("click", () => {
+    const idx = state.flashIndex % state.flashcards.length;
+    if (state.flashMastered.has(idx)) state.flashMastered.delete(idx); else state.flashMastered.add(idx);
+    render();
+  });
   document.querySelector("#flash-card")?.addEventListener("click", e => {
     const card = state.flashcards[state.flashIndex % state.flashcards.length];
     const showing = e.currentTarget.dataset.flipped === "true";
     e.currentTarget.dataset.flipped = String(!showing);
     document.querySelector("#flash-label").textContent = showing ? "QUESTION" : "ANSWER";
     document.querySelector("#flash-text").textContent = showing ? card.front : card.back;
-    document.querySelector(".flip-hint").textContent = "Click card to flip back ↻";
+    document.querySelector(".flip-hint").textContent = showing ? "Click card to reveal answer ↻" : "Click card to flip back ↻";
   });
+
   document.querySelectorAll("[data-answer]").forEach(b => b.addEventListener("click", () => { state.selectedAnswer = Number(b.dataset.answer); render(); }));
   document.querySelectorAll('[data-action="submit-answer"]').forEach(b => b.addEventListener("click", () => {
     if (state.selectedAnswer === null) return;
@@ -412,7 +523,7 @@ function bindEvents() {
     state.quizIndex++; state.selectedAnswer = null; render();
   }));
   document.querySelectorAll('[data-action="restart-quiz"]').forEach(b => b.addEventListener("click", () => { state.quizIndex = 0; state.quizScore = 0; state.selectedAnswer = null; render(); }));
-  document.querySelectorAll("[data-question]").forEach(b => b.addEventListener("click", () => { const input = document.querySelector("#ask-input"); if (input) { input.value = b.dataset.question; input.focus(); } }));
+  document.querySelectorAll("[data-question]").forEach(b => b.addEventListener("click", () => { const input = document.querySelector("#ask-input"); if(input){input.value=b.dataset.question; input.focus();} }));
   document.querySelector("#ask-form")?.addEventListener("submit", handleQuestion);
 }
 
@@ -429,7 +540,7 @@ async function handleFile(event) {
     for (let n = 1; n <= pdf.numPages; n++) {
       const page = await pdf.getPage(n);
       const textContent = await page.getTextContent();
-      const pageText = textContent.items.map(item => item.str).join(" ").replace(/\s+/g, " ").trim();
+      const pageText = textContent.items.map(item => item.str).join(" ").replace(/\s+/g," ").trim();
       pages.push(pageText);
     }
     const fullText = cleanPdfText(pages.join("\n\n"));
@@ -444,9 +555,12 @@ async function handleFile(event) {
     state.aiCache = {};
     state.loading = {};
     state.aiError = {};
+    state.mapOpen = {};
+    state.mapSelected = null;
     state.flashcards = makeFlashcards(fullText);
     state.quiz = makeQuiz(fullText);
-    state.flashIndex = 0; state.quizIndex = 0; state.quizScore = 0; state.selectedAnswer = null;
+    state.flashIndex = 0; state.flashMastered = new Set(); state.showHint = false;
+    state.quizIndex = 0; state.quizScore = 0; state.selectedAnswer = null;
     render();
     showToast(`Imported ${pdf.numPages} pages. Generating AI summary…`);
     loadTool("summary");
@@ -461,10 +575,10 @@ async function handleFile(event) {
 function makeSummaryExport() {
   const ai = state.aiCache.summary;
   if (ai) {
-    return `DOCUMENT SUMMARY\n${state.fileName}\n\nEXECUTIVE SUMMARY\n${ai.executiveOverview}\n\n${ai.sections.map((s, i) => `SECTION ${i + 1}: ${s.title}\n${s.summary}`).join("\n\n")}\n\nTOP CONCEPTS\n${(ai.topConcepts || []).map(c => `• ${c}`).join("\n")}`;
+    return `DOCUMENT SUMMARY\n${state.fileName}\n\nEXECUTIVE SUMMARY\n${ai.executiveOverview}\n\n${ai.sections.map((s,i) => `SECTION ${i+1}: ${s.title}\n${s.summary}`).join("\n\n")}\n\nTOP CONCEPTS\n${(ai.topConcepts || []).map(c => `• ${c}`).join("\n")}`;
   }
   const sections = splitSections(state.fullText);
-  return `DOCUMENT SUMMARY\n${state.fileName}\n\nEXECUTIVE SUMMARY\n${summarizeText(state.fullText, 7)}\n\n${sections.map((s, i) => `SECTION ${i + 1}: ${s.title}\n${summarizeText(s.text, 5)}`).join("\n\n")}\n\nKEY CONCEPTS\n${extractConcepts(state.fullText, 18).map(c => `• ${c.word} (${c.count} mentions)`).join("\n")}`;
+  return `DOCUMENT SUMMARY\n${state.fileName}\n\nEXECUTIVE SUMMARY\n${summarizeText(state.fullText, 7)}\n\n${sections.map((s,i) => `SECTION ${i+1}: ${s.title}\n${summarizeText(s.text, 5)}`).join("\n\n")}\n\nKEY CONCEPTS\n${extractConcepts(state.fullText, 18).map(c => `• ${c.word} (${c.count} mentions)`).join("\n")}`;
 }
 
 async function copyText(text) {
@@ -494,14 +608,14 @@ async function handleQuestion(event) {
   try {
     const data = await fetchAI("ask", question);
     const el = document.querySelector(`#${msgId}`);
-    if (el) el.innerHTML = `<span>✦ PAPERLENS</span><p>${escapeHtml(data.answer).replace(/\n/g, "<br>")}</p><small>Answered by Gemini AI from your PDF</small>`;
+    if (el) el.innerHTML = `<span>✦ PAPERLENS</span><p>${escapeHtml(data.answer).replace(/\n/g,"<br>")}</p><small>Answered by Gemini AI from your PDF</small>`;
   } catch {
     const queryTerms = question.toLowerCase().match(/[a-z][a-z0-9-]{2,}/g) || [];
     const paras = state.fullText.split(/\n+/).map(p => p.trim()).filter(p => p.length > 45);
-    const ranked = paras.map(p => ({ p, score: queryTerms.reduce((n, w) => n + (p.toLowerCase().includes(w) ? 1 : 0), 0) })).filter(x => x.score > 0).sort((a, b) => b.score - a.score).slice(0, 3);
+    const ranked = paras.map(p => ({ p, score: queryTerms.reduce((n,w) => n + (p.toLowerCase().includes(w) ? 1 : 0), 0) })).filter(x => x.score > 0).sort((a,b) => b.score-a.score).slice(0,3);
     const answer = ranked.length ? ranked.map(x => x.p).join("\n\n") : "I couldn't reach the AI or find a text match. Try another question.";
     const el = document.querySelector(`#${msgId}`);
-    if (el) el.innerHTML = `<span>✦ PAPERLENS</span><p>${escapeHtml(answer).replace(/\n/g, "<br>")}</p><small>Local fallback</small>`;
+    if (el) el.innerHTML = `<span>✦ PAPERLENS</span><p>${escapeHtml(answer).replace(/\n/g,"<br>")}</p><small>Local fallback</small>`;
   }
 }
 
